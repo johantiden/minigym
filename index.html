@@ -62,7 +62,7 @@ const CONFIG = {
     { name: "Filip", color: "var(--filip)" },
     { name: "Ida",   color: "var(--ida)" }
   ],
-  EXERCISES: ["Walking Lunges", "Lateral Raises", "Romanian Deadlift", "Pistol Squats"]
+  DEFAULT_EXERCISES: ["Walking Lunges", "Lateral Raises", "Romanian Deadlift", "Pistol Squats"]
 };
 // -----------------------------------------------------------------------
 
@@ -72,7 +72,43 @@ const get = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d } 
 const put = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)) } catch {} };
 
 let apiUrl = CONFIG.API_URL || get("gym-api", "");
+let apiToken = get("gym-token", "");
+
+// Support pairing via URL hash:
+// Accepts #https://... or #https://...&token=... or #api=https://...&token=...
+if (location.hash) {
+  try {
+    const raw = location.hash.replace(/^#/, "").trim();
+    let hApi = null, hToken = null;
+    if (raw.startsWith("http://") || raw.startsWith("https://")) {
+      const m = raw.match(/[?&](?:token|pass)=([^&]+)/);
+      if (m) {
+        hToken = decodeURIComponent(m[1]);
+        hApi = raw.replace(m[0], "");
+      } else {
+        hApi = raw;
+      }
+    } else {
+      const p = new URLSearchParams(raw);
+      hApi = p.get("api") || p.get("url");
+      hToken = p.get("token") || p.get("pass");
+    }
+    if (hApi) { apiUrl = hApi.trim(); put("gym-api", apiUrl); }
+    if (hToken !== null && hToken !== undefined) { apiToken = hToken.trim(); put("gym-token", apiToken); }
+    if (hApi || hToken !== null) {
+      console.log("[Minigym] Credentials paired from URL hash. API:", apiUrl, "Token:", apiToken ? "******" : "(none)");
+      status = apiUrl ? "Syncing…" : "Local only";
+      try { history.replaceState(null, "", location.pathname + location.search); } catch {}
+    }
+  } catch (err) {
+    console.warn("[Minigym] Failed to parse URL hash:", err);
+  }
+}
+
+console.log("[Minigym] Initialized. Mode:", apiUrl ? "Online" : "Local only", "| API URL:", apiUrl || "(none)", "| Token:", apiToken ? "******" : "(none)");
+
 let state = get(KEY, { attendees: CONFIG.USERS.map(u => u.name), sets: [] });
+let exercises = get("gym-exercises", CONFIG.DEFAULT_EXERCISES);
 let draft = get("gym-draft", {});
 let status = apiUrl ? "Syncing…" : "Local only";
 let inflight = 0;
@@ -81,28 +117,71 @@ const color = n => CONFIG.USERS.find(u => u.name === n)?.color || "gray";
 const save = () => put(KEY, state);
 
 async function call(body) {
-  if (!apiUrl) return;
+  if (!apiUrl) {
+    console.log("[Minigym] Offline/Local-only: call skipped for action:", body.action);
+    return;
+  }
   inflight++;
   try {
-    const r = await fetch(apiUrl, { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify(body) });
+    const payload = { ...body };
+    if (apiToken) payload.token = apiToken;
+    console.log("[Minigym] POST request:", body.action, payload);
+    const r = await fetch(apiUrl, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify(payload),
+      redirect: "follow"
+    });
+    if (!r.ok) throw new Error("HTTP " + r.status);
     const j = await r.json();
     if (j.error) throw new Error(j.error);
     status = "Synced";
-  } catch (e) { status = "Sync failed"; }
+    console.log("[Minigym] POST success:", body.action, j);
+  } catch (e) {
+    console.error("[Minigym] POST error for action", body.action, ":", e);
+    status = e.message === "Unauthorized" ? "Unauthorized" : "Sync failed";
+    if (status === "Unauthorized") render();
+  }
   inflight--;
   paintStatus();
 }
 
 async function pull() {
-  if (!apiUrl || inflight) return;
+  if (!apiUrl) {
+    console.log("[Minigym] Pull skipped: no API URL set.");
+    return;
+  }
+  if (inflight) {
+    console.log("[Minigym] Pull skipped: request in flight.");
+    return;
+  }
   try {
-    const r = await fetch(apiUrl + "?date=" + today);
+    let u;
+    try { u = new URL(apiUrl); } catch { throw new Error("Invalid API URL: " + apiUrl); }
+    u.searchParams.set("date", today);
+    if (apiToken) u.searchParams.set("token", apiToken);
+    console.log("[Minigym] GET pull from:", u.toString().replace(/token=[^&]+/, "token=******"));
+    const r = await fetch(u.toString(), { redirect: "follow" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
     const j = await r.json();
-    if (j.error || inflight) throw new Error(j.error || "busy");
+    if (j.error) throw new Error(j.error);
+    if (inflight) return;
     if (j.attendees) state.attendees = j.attendees;
+    if (j.exercises && Array.isArray(j.exercises) && j.exercises.length) {
+      exercises = j.exercises;
+      put("gym-exercises", exercises);
+    }
     state.sets = j.sets || [];
-    save(); status = "Synced"; render();
-  } catch (e) { status = "Offline"; paintStatus(); }
+    save();
+    status = "Synced";
+    console.log("[Minigym] GET pull success. Sets:", state.sets.length, "Attendees:", state.attendees, "Exercises:", exercises);
+    render();
+  } catch (e) {
+    console.error("[Minigym] GET pull error:", e);
+    const prev = status;
+    status = e.message === "Unauthorized" ? "Unauthorized" : "Offline";
+    if (status !== prev) render(); else paintStatus();
+  }
 }
 
 function paintStatus() { const s = document.getElementById("status"); if (s) s.textContent = status; }
@@ -120,11 +199,13 @@ function render() {
   app.innerHTML = `
     <h1>Minigym</h1>
     <div class="sub"><span>${nice}</span><span id="status">${status}</span></div>
-    ${apiUrl ? "" : `<div class="note" style="margin-top:12px">Data is only stored on this device. <button data-act="setapi">Connect Google Sheet</button></div>`}
+    ${status === "Unauthorized"
+      ? `<div class="note" style="margin-top:12px;border-color:#e05252;color:#e05252">Passphrase invalid or missing. <button data-act="setapi">Update passphrase</button></div>`
+      : (!apiUrl ? `<div class="note" style="margin-top:12px">Data is only stored on this device. <button data-act="setapi">Connect Google Sheet</button></div>` : "")}
     <div class="who">${CONFIG.USERS.map(u => `
       <button class="chip ${state.attendees.includes(u.name) ? "on" : ""}" style="--c:${u.color}" data-act="att" data-u="${u.name}">${u.name}</button>`).join("")}
     </div>
-    ${CONFIG.EXERCISES.map(exHtml).join("")}
+    ${[...new Set([...exercises, ...state.sets.map(s => s.exercise)])].map(exHtml).join("")}
     ${apiUrl ? `<div class="sub"><button data-act="setapi" style="text-decoration:underline">Sheet settings</button></div>` : ""}`;
 }
 
@@ -167,6 +248,7 @@ document.addEventListener("click", e => {
     const u = b.dataset.u, a = state.attendees;
     state.attendees = a.includes(u) ? a.filter(n => n !== u) : CONFIG.USERS.map(x => x.name).filter(n => a.includes(n) || n === u);
     save(); call({ action: "attendees", date: today, users: state.attendees }); render();
+    console.log("[Minigym] Attendees updated:", state.attendees);
   } else if (act === "user") { d(ex).user = b.dataset.u; render(); }
   else if (act === "adj") {
     const x = d(ex), f = b.dataset.f;
@@ -176,13 +258,29 @@ document.addEventListener("click", e => {
     const x = d(ex);
     const set = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), date: today, exercise: ex, user: x.user, weight: x.weight, reps: x.reps, extra: "" };
     state.sets.push(set); save(); call({ action: "addSet", ...set }); render();
+    console.log("[Minigym] Logged set locally:", set);
     if (navigator.vibrate) navigator.vibrate(20);
   } else if (act === "del") {
     state.sets = state.sets.filter(s => s.id !== b.dataset.id);
     save(); call({ action: "deleteSet", id: b.dataset.id }); render();
+    console.log("[Minigym] Deleted set locally:", b.dataset.id);
   } else if (act === "setapi") {
     const v = prompt("Paste your Apps Script web app URL (leave empty for local only):", apiUrl);
-    if (v !== null) { apiUrl = v.trim(); put("gym-api", apiUrl); status = apiUrl ? "Syncing…" : "Local only"; render(); pull(); }
+    if (v !== null) {
+      apiUrl = v.trim();
+      put("gym-api", apiUrl);
+      if (apiUrl) {
+        const t = prompt("Enter shared passphrase (TOKEN):", apiToken);
+        if (t !== null) {
+          apiToken = t.trim();
+          put("gym-token", apiToken);
+        }
+      }
+      console.log("[Minigym] Settings updated. API URL:", apiUrl, "Token:", apiToken ? "******" : "(none)");
+      status = apiUrl ? "Syncing…" : "Local only";
+      render();
+      pull();
+    }
   }
 });
 
