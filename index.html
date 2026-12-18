@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Minigym</title>
+<meta name="apple-mobile-web-app-title" content="Minigym">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1d2433">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Barlow:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#eceee9;--card:#fbfbf8;--ink:#1d2433;--mute:#667085;--line:#d9dcd5;--btn:#1d2433;--btn-ink:#fff;
+--johan:#2f6fed;--filip:#e08a00;--ida:#c2358f;
+--head:"Barlow Condensed","Arial Narrow",system-ui,sans-serif;--body:"Barlow",system-ui,-apple-system,sans-serif}
+@media (prefers-color-scheme:dark){:root{--bg:#12161f;--card:#1c2230;--ink:#eef0f4;--mute:#9aa3b5;--line:#2c3446;--btn:#eef0f4;--btn-ink:#12161f;
+--johan:#6b9bff;--filip:#ffb340;--ida:#f07cc3}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.4 var(--body);padding:env(safe-area-inset-top) 0 calc(40px + env(safe-area-inset-bottom))}
+main{max-width:560px;margin:0 auto;padding:16px}
+h1{font:700 30px/1 var(--head);margin:8px 0 2px}
+h2{font:700 24px/1.1 var(--head);margin:0}
+.sub{color:var(--mute);font-size:14px;display:flex;justify-content:space-between;align-items:center}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+.who{display:flex;gap:8px;margin:16px 0 20px}
+.chip{flex:1;padding:12px 4px;border-radius:12px;border:2px solid var(--line);font-weight:600;background:var(--card);color:var(--mute)}
+.chip.on{color:var(--ink);border-color:var(--c);box-shadow:inset 0 -4px 0 var(--c)}
+.ex{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:14px}
+.set{display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--line)}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--c);flex:none}
+.set .n{color:var(--mute);width:20px;font-size:14px}
+.set .u{flex:1;font-weight:500}
+.set .v{font:700 20px var(--head)}
+.set .x{color:var(--mute);font-size:20px;padding:0 6px}
+.empty{color:var(--mute);font-size:14px;padding:8px 0}
+.add{margin-top:12px}
+.pick{display:flex;gap:6px;margin-bottom:10px}
+.pick button{flex:1;padding:8px;border-radius:999px;border:2px solid var(--line);font-weight:600;font-size:14px;color:var(--mute)}
+.pick button.sel{border-color:var(--c);color:var(--ink);background:color-mix(in srgb,var(--c) 18%,transparent)}
+.row{display:flex;gap:10px}
+.fld{flex:1}
+.fld label{display:block;font-size:13px;color:var(--mute);margin-bottom:4px}
+.step{display:flex;align-items:stretch;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.step button{width:42px;font-size:22px;background:var(--bg)}
+.step input{width:100%;min-width:0;border:0;text-align:center;font:700 22px var(--head);background:transparent;color:var(--ink);padding:8px 0}
+.log{width:100%;margin-top:12px;padding:14px;border-radius:12px;background:var(--btn);color:var(--btn-ink);font-weight:600}
+.log:disabled{opacity:.4}
+.note{background:var(--card);border:1px dashed var(--line);border-radius:10px;padding:10px 12px;font-size:14px;color:var(--mute);margin-bottom:16px}
+.note button{text-decoration:underline;color:var(--ink)}
+#status{font-size:13px}
+</style>
+</head>
+<body>
+<main id="app"></main>
+<script>
+// ---- Config (edit these) ----------------------------------------------
+const CONFIG = {
+  API_URL: "",   // paste your Apps Script web app URL here (or set it in the app)
+  USERS: [
+    { name: "Johan", color: "var(--johan)" },
+    { name: "Filip", color: "var(--filip)" },
+    { name: "Ida",   color: "var(--ida)" }
+  ],
+  EXERCISES: ["Walking Lunges", "Lateral Raises", "Romanian Deadlift", "Pistol Squats"]
+};
+// -----------------------------------------------------------------------
+
+const today = new Date().toLocaleDateString("sv-SE"); // YYYY-MM-DD in local time
+const KEY = "gym-" + today;
+const get = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d } catch { return d } };
+const put = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)) } catch {} };
+
+let apiUrl = CONFIG.API_URL || get("gym-api", "");
+let state = get(KEY, { attendees: CONFIG.USERS.map(u => u.name), sets: [] });
+let draft = get("gym-draft", {});
+let status = apiUrl ? "Syncing…" : "Local only";
+let inflight = 0;
+
+const color = n => CONFIG.USERS.find(u => u.name === n)?.color || "gray";
+const save = () => put(KEY, state);
+
+async function call(body) {
+  if (!apiUrl) return;
+  inflight++;
+  try {
+    const r = await fetch(apiUrl, { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (j.error) throw new Error(j.error);
+    status = "Synced";
+  } catch (e) { status = "Sync failed"; }
+  inflight--;
+  paintStatus();
+}
+
+async function pull() {
+  if (!apiUrl || inflight) return;
+  try {
+    const r = await fetch(apiUrl + "?date=" + today);
+    const j = await r.json();
+    if (j.error || inflight) throw new Error(j.error || "busy");
+    if (j.attendees) state.attendees = j.attendees;
+    state.sets = j.sets || [];
+    save(); status = "Synced"; render();
+  } catch (e) { status = "Offline"; paintStatus(); }
+}
+
+function paintStatus() { const s = document.getElementById("status"); if (s) s.textContent = status; }
+
+function d(ex) {
+  const attending = state.attendees;
+  const x = draft[ex] || (draft[ex] = { user: attending[0], weight: 0, reps: 10 });
+  if (!attending.includes(x.user)) x.user = attending[0];
+  return x;
+}
+
+function render() {
+  const app = document.getElementById("app");
+  const nice = new Date().toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" });
+  app.innerHTML = `
+    <h1>Minigym</h1>
+    <div class="sub"><span>${nice}</span><span id="status">${status}</span></div>
+    ${apiUrl ? "" : `<div class="note" style="margin-top:12px">Data is only stored on this device. <button data-act="setapi">Connect Google Sheet</button></div>`}
+    <div class="who">${CONFIG.USERS.map(u => `
+      <button class="chip ${state.attendees.includes(u.name) ? "on" : ""}" style="--c:${u.color}" data-act="att" data-u="${u.name}">${u.name}</button>`).join("")}
+    </div>
+    ${CONFIG.EXERCISES.map(exHtml).join("")}
+    ${apiUrl ? `<div class="sub"><button data-act="setapi" style="text-decoration:underline">Sheet settings</button></div>` : ""}`;
+}
+
+function exHtml(ex, i) {
+  const sets = state.sets.filter(s => s.exercise === ex);
+  const x = d(ex);
+  const who = state.attendees;
+  return `<section class="ex" data-ex="${ex}">
+    <h2>${ex}</h2>
+    ${sets.length ? sets.map((s, n) => `
+      <div class="set"><span class="n">${n + 1}</span><span class="dot" style="--c:${color(s.user)}"></span>
+        <span class="u">${s.user}</span><span class="v">${s.weight} kg × ${s.reps}</span>
+        <button class="x" data-act="del" data-id="${s.id}" aria-label="Delete set">×</button></div>`).join("")
+      : `<div class="empty">No sets yet</div>`}
+    <div class="add">
+      <div class="pick">${who.map(u => `<button class="${x.user === u ? "sel" : ""}" style="--c:${color(u)}" data-act="user" data-u="${u}">${u}</button>`).join("")}</div>
+      <div class="row">
+        <div class="fld"><label>Added weight (kg)</label>
+          <div class="step"><button data-act="adj" data-f="weight" data-d="-2.5">−</button>
+          <input inputmode="decimal" data-f="weight" value="${x.weight}">
+          <button data-act="adj" data-f="weight" data-d="2.5">+</button></div></div>
+        <div class="fld"><label>Reps</label>
+          <div class="step"><button data-act="adj" data-f="reps" data-d="-1">−</button>
+          <input inputmode="numeric" data-f="reps" value="${x.reps}">
+          <button data-act="adj" data-f="reps" data-d="1">+</button></div></div>
+      </div>
+      <button class="log" data-act="log" ${who.length ? "" : "disabled"}>${who.length ? "Log set for " + x.user : "Select who is training"}</button>
+    </div></section>`;
+}
+
+document.addEventListener("input", e => {
+  const f = e.target.dataset.f, ex = e.target.closest("[data-ex]")?.dataset.ex;
+  if (f && ex) { d(ex)[f] = parseFloat(e.target.value.replace(",", ".")) || 0; put("gym-draft", draft); }
+});
+
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-act]"); if (!b) return;
+  const act = b.dataset.act, ex = b.closest("[data-ex]")?.dataset.ex;
+  if (act === "att") {
+    const u = b.dataset.u, a = state.attendees;
+    state.attendees = a.includes(u) ? a.filter(n => n !== u) : CONFIG.USERS.map(x => x.name).filter(n => a.includes(n) || n === u);
+    save(); call({ action: "attendees", date: today, users: state.attendees }); render();
+  } else if (act === "user") { d(ex).user = b.dataset.u; render(); }
+  else if (act === "adj") {
+    const x = d(ex), f = b.dataset.f;
+    x[f] = Math.max(0, Math.round((x[f] + parseFloat(b.dataset.d)) * 100) / 100);
+    put("gym-draft", draft); render();
+  } else if (act === "log") {
+    const x = d(ex);
+    const set = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), date: today, exercise: ex, user: x.user, weight: x.weight, reps: x.reps, extra: "" };
+    state.sets.push(set); save(); call({ action: "addSet", ...set }); render();
+    if (navigator.vibrate) navigator.vibrate(20);
+  } else if (act === "del") {
+    state.sets = state.sets.filter(s => s.id !== b.dataset.id);
+    save(); call({ action: "deleteSet", id: b.dataset.id }); render();
+  } else if (act === "setapi") {
+    const v = prompt("Paste your Apps Script web app URL (leave empty for local only):", apiUrl);
+    if (v !== null) { apiUrl = v.trim(); put("gym-api", apiUrl); status = apiUrl ? "Syncing…" : "Local only"; render(); pull(); }
+  }
+});
+
+render(); pull();
+setInterval(pull, 20000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) pull(); });
+</script>
+</body>
+</html>
